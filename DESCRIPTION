@@ -1,0 +1,33 @@
+Package: creditriskr
+Title: Motor de Scoreo Crediticio + Staging IFRS 9 (Gemelo en R)
+Version: 1.0.0
+Date: 2026-12-04
+Authors@R: person("Wembley Emmanuel", "Ibarra Tepato",
+  email = "wembleibarra@gmail.com",
+  role = c("aut", "cre"),
+  comment = c(ORCID = "0000-0000-0000-0000"))
+Description: Scorecard de crédito 300-850 (WoE/IV, log-odds PDO 40),
+  staging IFRS 9 y pérdida esperada EL = PD x LGD x EAD, recalibrado
+  sobre 50,000 préstamos reales de LendingClub. Gemelo en R del motor
+  Python `credit-risk-scoring-engine` y del API Java
+  `credit-risk-scoring-api-java`: los tres dan los mismos números,
+  caso por caso. Proyecto, no paquete CRAN: se corre por archivos
+  (R/*.R) y las pruebas con `Rscript tests/testthat.R`.
+License: MIT
+Encoding: UTF-8
+Language: es-MX
+Depends:
+    R (>= 4.0.0)
+Imports:
+    stats,
+    utils,
+    jsonlite (>= 1.8.0)
+Suggests:
+    testthat (>= 3.0.0),
+    dplyr,
+    ggplot2,
+    rmarkdown,
+    knitr,
+    readr,
+    tibble
+RoxygenNote: NA

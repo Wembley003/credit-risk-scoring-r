@@ -1,0 +1,4 @@
+"Banda_Score_FICO","Rango_Puntos","Decision_Motor","Solicitudes_Evaluadas","Tasa_Aprobacion_Pct","PD_Calibrada_Logit","PD_Observada","PSI_Banda","DTI_Promedio_Pct","KS_Separacion_Acumulada"
+"01_Subprime_Critico","300-549","RECHAZADO",11436,0,0.4375,0.2407,0.0319,33.72,0.0581
+"02_Subprime_Revision","550-619","APROBADO_CONDICIONADO",5669,51.79,0.1279,0.2445,0,35.55,0.091
+"03_Near_Prime","620-679","APROBADO_CONDICIONADO",14452,100,0.0515,0.1804,0.02,25.23,0

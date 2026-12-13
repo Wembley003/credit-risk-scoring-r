@@ -1,0 +1,278 @@
+---
+title: "Scorecard de crédito en R: validación sobre LendingClub real"
+subtitle: "Motor de reglas 300–850 + staging IFRS 9 — gemelo en R del motor Python y del API Java"
+author: "Wembley Emmanuel Ibarra Tepato"
+date: "2026-12-04"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+root <- normalizePath(file.path(dirname(knitr::current_input()), ".."))
+for (f in c("R/engine.R", "R/governance.R", "R/pipeline.R")) {
+  source(file.path(root, f))
+}
+library(ggplot2)
+```
+
+## 1. Qué es esto
+
+Un motor de **reglas** de scoreo crediticio en R, no un modelo estimado.
+Nadie corrió una regresión logística sobre una cartera real para sacar
+estos pesos: el logit es un intercepto más ajustes por tramos (DTI, días
+de mora, antigüedad crediticia, estabilidad laboral) fijados por
+criterio de riesgo, y la PD sale de ese logit por la sigmoide. Es el
+gemelo en R del motor Python `credit-risk-scoring-engine` y del API
+Java `credit-risk-scoring-api-java`: los tres dan los mismos números,
+caso por caso (paridad verificada en `tests/testthat/test-engine.R`:
+623/315/655/433/531/545, rango 300–655).
+
+Lo que sí es real: el intercepto se recalibró el 4 dic 2026 sobre
+**50,000 préstamos reales de LendingClub** (de −1.8 a −1.2069), así que
+la PD media que el motor predice casi iguala el default observado.
+Es una corrección de nivel, no un modelo nuevo: los pesos por banda no
+se tocaron, y el motor sigue ordenando poco (ver §4).
+
+```{r bronce}
+bronze <- validate_bronze(load_bronze(file.path(root, "data", "lendingclub_applicants.csv")))
+silver <- score_to_silver(bronze)
+resolved <- silver[!is.na(silver$default_observado), ]
+dev <- resolved[resolved$issue_d <= "2014-12", ]
+prod <- resolved[resolved$issue_d > "2014-12", ]
+```
+
+| Dato | Valor |
+|---|---|
+| Fuente | LendingClub, Hugging Face `zyplai/stabilization-uplift`, `lending_club/train.parquet` |
+| Descarga | 4 dic 2026 |
+| Tamaño / SHA-256 | 7,116,352 bytes / `5780cb18…eb69ab` |
+| Préstamos | `r nrow(bronze)` × 112 columnas, `issue_d` 2007-07 → 2018-03 |
+| Financiado total | $`r format(sum(bronze$monto_solicitado), big.mark = ",")` |
+| Default observado | `r sum(!is.na(silver$default_observado) & silver$default_observado == 1)` (`r round(mean(!is.na(silver$default_observado) & silver$default_observado == 1) * 100, 2)`%) |
+| Resueltos (validación) | `r nrow(resolved)`, default observado `r round(mean(resolved$default_observado) * 100, 2)`% |
+
+## 2. Calibración: la PD media predicha casi iguala la observada
+
+```{r calibracion}
+pd_media_50k <- mean(silver$probabilidad_default_12m_pct)
+pd_media_resueltos <- mean(resolved$probabilidad_default_12m_pct)
+default_50k <- mean(!is.na(silver$default_observado) & silver$default_observado == 1) * 100
+default_resueltos <- mean(resolved$default_observado) * 100
+```
+
+| Métrica | Valor |
+|---|---|
+| PD media predicha (50,000) | `r round(pd_media_50k, 2)`% |
+| Default observado (50,000) | `r round(default_50k, 2)`% |
+| PD media predicha (resueltos) | `r round(pd_media_resueltos, 2)`% vs observado `r round(default_resueltos, 2)`% |
+| Con el intercepto viejo (−1.8) | 12.96% predicha — el motor subestimaba el nivel en 6.45 pp |
+
+Esa brecha es lo que corrige la recalibración: un desplazamiento de
++0.5931 en el intercepto (−1.8 → −1.2069), con los pesos por banda
+intactos. Cada score baja 34.25 puntos.
+
+### Calibración por banda de score (producción 2015–2018)
+
+```{r bandas, fig.cap="PD calibrada (motor) vs PD observada por banda de score. La banda 03 calibra bajo y la 01 calibra alto: el score abre más el abanico de lo que la realidad justifica."}
+bandas <- gold_score_band_table(prod, reference_silver = dev)
+bandas_plot <- data.frame(
+  Banda_Score_FICO = rep(bandas$Banda_Score_FICO, 2),
+  tipo = rep(c("PD calibrada (motor)", "PD observada"),
+             each = nrow(bandas)),
+  pd = c(bandas$PD_Calibrada_Logit, bandas$PD_Observada)
+)
+ggplot(bandas_plot, aes(x = Banda_Score_FICO, y = pd, fill = tipo)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = function(x) paste0(round(x * 100), "%")) +
+  labs(x = "Banda de score", y = "PD", fill = NULL,
+       title = "Calibración por banda de score (producción 2015–2018)") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+```{r tabla-bandas, echo=FALSE}
+knitr::kable(bandas, digits = 4,
+             caption = "Tabla estrella por banda de score (producción 2015–2018).")
+```
+
+## 3. Pérdida esperada a 12 meses y LGD
+
+**LGD primaria de la columna: 46.26%.** Definición, con el denominador
+explícito: LGD = Σ max(funded − total_pymnt, 0) / Σ funded sobre los
+9,703 préstamos incumplidos. Denominador: el `funded_amnt` de los
+préstamos incumplidos, no de toda la cartera y no `out_prncp` — que
+vale cero en los castigados de este archivo (usarlo da una LGD absurda
+de ≈ −965). Las recuperaciones son `total_pymnt` (todo lo cobrado:
+cuotas, intereses, cargos y recuperaciones post-castigo), no solo la
+columna `recoveries`.
+
+```{r lgd-el}
+inc <- silver[!is.na(silver$default_observado) & silver$default_observado == 1, ]
+perdida <- pmax(inc$monto_solicitado - inc$total_pymnt, 0)
+lgd_primaria <- sum(perdida) / sum(inc$monto_solicitado)
+lgd_secundaria <- 1 - sum(inc$recoveries) / sum(inc$monto_solicitado)
+el_12m_primaria <- sum((silver$probabilidad_default_12m_pct / 100) * 0.4626 *
+                         silver$monto_solicitado)
+el_12m_contrato <- sum((silver$probabilidad_default_12m_pct / 100) * 0.45 *
+                         silver$monto_solicitado)
+```
+
+| Cifra | Valor |
+|---|---|
+| LGD primaria (46.26%) | Σ max(funded − total_pymnt, 0) = $`r format(round(sum(perdida), 2), big.mark = ",")` / Σ funded incumplidos $`r format(round(sum(inc$monto_solicitado), 2), big.mark = ",")` |
+| Pérdida realizada (incumplidos) | $`r format(round(sum(perdida), 2), big.mark = ",")` |
+| EL a 12 meses, LGD primaria, préstamo por préstamo (50,000) | $`r format(round(el_12m_primaria, 2), big.mark = ",")` |
+| EL a 12 meses, LGD de contrato 0.45 (50,000) | $`r format(round(el_12m_contrato, 2), big.mark = ",")` |
+| EL del ADK por grado (citada) | $67,720,539.36 |
+| EL de portfolio-analytics por segmento (citada) | $67,645,508.69 |
+| LGD secundaria: 1 − recoveries / funded (solo post-castigo) | `r round(lgd_secundaria * 100, 2)`% — EL $134,845,541.51 |
+
+La EL a 12 meses del motor a LGD primaria ($65.67M) queda 5.0% por
+debajo de la pérdida realizada ($69.13M) y 3.0% por debajo de la EL
+del ADK por grado ($67.72M): la diferencia con el ADK es la
+segmentación (promedios por grado contra PD préstamo por préstamo),
+no la fórmula. La LGD secundaria (92.1%) mide solo lo recuperado
+después del castigo e ignora los ~$70M que los incumplidos sí pagaron
+en cuotas antes de castigarse: se reporta aparte, nunca mezclada en
+la EL primaria.
+
+## 4. Discriminación y estabilidad (resueltos, n = 49,023)
+
+```{r metricas}
+metrics <- compute_ks_and_gini(resolved$default_observado,
+                               resolved$probabilidad_default_12m_pct / 100.0)
+psi_res <- compute_psi(dev$score, prod$score)
+iv_dti <- compute_woe_iv(resolved, "ratio_dti_pct", "default_observado")$iv
+iv_mora <- compute_woe_iv(resolved, "max_dias_mora_historica", "default_observado")$iv
+iv_hist <- compute_woe_iv(resolved, "antiguedad_crediticia_meses", "default_observado")$iv
+iv_stab <- compute_woe_iv(resolved, "estabilidad_laboral_meses", "default_observado")$iv
+```
+
+| Métrica | Valor | Lectura |
+|---|---|---|
+| KS | `r metrics$ks_statistic` | Separación débil entre buenos y malos |
+| AUROC | `r metrics$auroc` | Ordena apenas mejor que azar |
+| Gini (2·AUC − 1) | `r metrics$gini_coefficient` | Consistente con el AUROC |
+| PSI desarrollo (2007–2014) vs producción (2015–2018) | `r psi_res$psi` — `r psi_res$drift_status` | La población que llega se parece a la que calibró, aunque la cartera se volvió más riesgosa: default `r round(mean(dev$default_observado) * 100, 2)`% → `r round(mean(prod$default_observado) * 100, 2)`% |
+| Score medio / rango | `r round(mean(silver$score), 1)` / `r min(silver$score)`–`r max(silver$score)` | — |
+
+El AUROC bajo no es un bug: un scorecard WoE/logístico construido con
+estas mismas variables llega a 0.6303 con el score de buró y a 0.5934
+sin él, y este motor de reglas ni siquiera recibe el buró. El
+intercepto arregla el nivel (la PD media), no el ranking. El motor
+precia la EL honestamente a nivel de cartera; no es un modelo de
+suscripción de producción por sí solo.
+
+### Information Value por variable (resueltos)
+
+| Variable | IV | Lectura |
+|---|---|---|
+| DTI | `r iv_dti` | Media: lo único que separa con algo de fuerza |
+| Antigüedad crediticia | `r iv_hist` | Inútil por sí sola |
+| Estabilidad laboral | `r iv_stab` | Inútil por sí sola |
+| Días de mora histórica (proxy) | `r iv_mora` | Inútil por sí sola: las tasas de default por mora son 19.03% / 21.14% / 21.35%, casi planas |
+
+El proxy de mora apenas separa porque el buró ya filtró en
+originación y porque `delinq_2yrs` solo cubre 2 años: un moroso
+de hace 3 años se ve limpio.
+
+```{r curva-ks, fig.cap="Curva KS: distribuciones acumuladas de malos y buenos ordenados por PD. La separación máxima (KS) es la distancia vertical mayor entre las dos curvas."}
+ord <- order(resolved$probabilidad_default_12m_pct, decreasing = TRUE)
+y_sorted <- resolved$default_observado[ord]
+cum_bad <- cumsum(y_sorted == 1) / sum(y_sorted == 1)
+cum_good <- cumsum(y_sorted == 0) / sum(y_sorted == 0)
+ks_df <- data.frame(
+  fraccion = rep(seq_along(y_sorted) / length(y_sorted), 2),
+  grupo = rep(c("Malos", "Buenos"), each = length(y_sorted)),
+  acumulada = c(cum_bad, cum_good)
+)
+ggplot(ks_df, aes(x = fraccion, y = acumulada, color = grupo)) +
+  geom_line() +
+  labs(x = "Fracción de la cartera (ordenada por PD, de mayor a menor)",
+       y = "Distribución acumulada", color = NULL,
+       title = "Curva KS: malos vs buenos ordenados por PD") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+```{r dist-score, fig.cap="Distribución del score por desenlace observado. Los malos se concentran a la izquierda, pero el traslape es grande: por eso el KS es 0.097 y el AUROC 0.56."}
+ggplot(resolved, aes(x = score, fill = factor(default_observado))) +
+  geom_histogram(bins = 40, position = "identity", alpha = 0.6) +
+  scale_fill_discrete(name = "Desenlace", labels = c("Pagado", "Default")) +
+  labs(x = "Score", y = "Préstamos",
+       title = "Distribución del score por desenlace observado") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+## 5. Decisiones y stages IFRS 9
+
+```{r decisiones, echo=FALSE}
+knitr::kable(as.data.frame(table(silver$decision), stringsAsFactors = FALSE),
+             col.names = c("Decisión", "Créditos"),
+             caption = "Decisiones del motor (50,000). Nadie se auto-aprueba: el mejor score alcanzable es 655 y el tier automático empieza en 680.")
+```
+
+**Leer la EL por stage con cuidado.** La EL del motor por stage es la
+provisión IFRS 9: Stage 3 con PD efectiva 1.0 y Stage 2 con PD
+lifetime (toda la vida del crédito). En esta cartera
+sobre-provisiona: el proxy de mora severa marca Stage 3 a 10,906
+préstamos cuyo default real es 21.35% — el modelo trata la huella
+de una mora vieja en el buró como si el préstamo estuviera hoy en
+default. La EL comparable con la pérdida realizada es la EL a 12
+meses (§3), no esta provisión por stage.
+
+```{r el-stage, echo=FALSE}
+knitr::kable(gold_expected_loss_by_stage(resolved), digits = 2,
+             caption = "EAD y EL del motor por stage IFRS 9 (resueltos).")
+```
+
+## 6. Limitaciones, sin esconder nada
+
+1. **Es un motor de reglas, no un modelo estimado.** Los pesos por
+   banda son criterio de riesgo, no coeficientes de una regresión.
+   La recalibración corrigió el nivel (la PD media), no el ranking.
+2. **Ordena poco (AUROC 0.5606, KS 0.0970).** La señal vive en el
+   score de buró, que este motor no recibe como entrada. No es un
+   modelo de suscripción de producción por sí solo.
+3. **La provisión por stage sobre-provisiona en esta cartera**
+   (ver §5): el proxy de mora severa marca Stage 3 a préstamos
+   cuyo default real es 21.35%.
+4. **Las bandas sobre-ponderan la mora en esta cartera:** la PD
+   observada supera a la calibrada en la banda 03 (18.04% vs 5.15%)
+   y queda por debajo en la 01 (24.07% vs 43.75%).
+5. **Préstamos personales sin garantía:** no hay LTV ni colateral,
+   así que el motor no dice nada de crédito hipotecario. El score
+   de buró es FICO por rango (`fico_range_low` 640–845), no un
+   score exacto.
+6. **R redondea mitad al par; Java mitad hacia arriba.** El motor
+   redondea a mano (mitad hacia arriba) para dar el mismo centavo
+   que el Python y el Java. El KS puede moverse en el cuarto
+   decimal contra el Python por el orden de los empates en la PD
+   redondeada (ver `R/governance.R`).
+
+## 7. Reproducir
+
+```r
+# Una solicitud (el caso de referencia: score 623, PD 6.26%)
+source("R/engine.R")
+evaluate_applicant(list(
+  ingreso_mensual_neto = 58000, monto_solicitado = 180000, plazo_meses = 24,
+  deudas_actuales_mensuales = 6500, max_dias_mora_historica = 0,
+  antiguedad_crediticia_meses = 48, estabilidad_laboral_meses = 30
+))
+
+# Validación completa + regenerar resultados y tabla BI
+Rscript scripts/run_validation.R
+
+# Pruebas: Rscript tests/testthat.R
+
+# Este informe:
+rmarkdown::render("report/informe-validacion.Rmd")
+```
+
+La validación es determinista: dos corridas sobre el mismo Bronce
+dan los mismos archivos (salvo los timestamps, que no se versionan).
